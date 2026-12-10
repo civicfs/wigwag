@@ -71,7 +71,7 @@
     "string-width": "8.3.0",
     "ulid": "3.0.2",
     "wrap-ansi": "10.0.2",
-    "ws": "8.22.0",
+    "ws": "8.23.0",
     "zod": "4.6.5"
   },
   "devDependencies": {
