@@ -75,14 +75,14 @@
     "zod": "4.6.5"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.5.15",
-    "@types/node": "26.6.4",
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "26.6.12",
     "@types/react": "19",
     "@types/ws": "8.18.2",
     "ink-testing-library": "4.0.0",
-    "tsup": "8.5.1",
-    "typescript": "7.0.2",
-    "vitest": "5.0.3"
+    "tsup": "9.0.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
   },
   "publishConfig": {
     "access": "public",
