@@ -238,7 +238,7 @@ export const METHODS = {
     'hook',
     z.object({
       agent: z.literal('claude'),
-      event: z.enum(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop']),
+      event: z.enum(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'StopFailure', 'Interrupt']),
       agent_session_id: z.string().min(1),
       cwd: z.string(),
       pid_chain: z.array(z.number().int()),
@@ -248,6 +248,7 @@ export const METHODS = {
       session_title: z.string().max(1000).optional(),
       transcript_path: z.string().startsWith('/').max(4096).optional(),
       source: z.string().max(32).optional(),
+      prompt_id: z.string().max(100).optional(),
     }),
   ),
 

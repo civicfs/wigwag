@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 import { parseArgs } from 'node:util';
 import { resolveHome } from '../config.js';
 import { WigwagError } from '../errors.js';
-import { type ClaudeHookEvent, runClaudeHook } from '../hooks/claude.js';
+import { CLAUDE_HOOK_EVENTS, type ClaudeHookEvent, runClaudeHook } from '../hooks/claude.js';
 import { install, packageRoot, uninstall } from '../install/install.js';
 import { runMcp } from '../mcp/server.js';
 import { runQuestionHook } from '../questions/hook.js';
@@ -234,8 +234,7 @@ async function main(argv: string[]): Promise<void> {
       if ((sub === 'claude' || sub === 'codex') && (rest[0] === 'QuestionReady' || rest[0] === 'PreToolUse'))
         return runQuestionHook(sub, rest[0]);
       const event = rest[0] as ClaudeHookEvent;
-      if (sub === 'claude' && ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'].includes(event))
-        return runClaudeHook(event);
+      if (sub === 'claude' && CLAUDE_HOOK_EVENTS.includes(event)) return runClaudeHook(event);
       return; // hooks must never break a session
     }
     default:

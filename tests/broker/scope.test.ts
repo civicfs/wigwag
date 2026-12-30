@@ -555,12 +555,14 @@ describe('workspace scoping security round 2 (R46)', () => {
     expect(await inboxIds(b)).toEqual([]);
   });
 
-  it('N4: a hook whose cwd is in another workspace is not bound and gets no digest', async () => {
+  it('N4: a hook from another workspace cannot bind a session, but an established conversation keeps its hooks after cd', async () => {
     const a = await mcpClient(home, { requested_name: 'alpha-one', cwd: repoA, mcp_ppid: 4242, pid_chain: [4242, 1] });
     closers.push(() => a.client.close());
     const c = await mcpClient(home, { requested_name: 'gamma-one', cwd: repoA, mcp_ppid: 5151, pid_chain: [5151, 1] });
     closers.push(() => c.client.close());
     const s = await join2('sender-one', repoA);
+    const running = (pids: number[]) => new Map(pids.map((x) => [x, `start-${x}`]));
+    broker.processProbe = running;
     const h = await hookClient();
     // The hook runs under the session's claude process (agent_pid), so only the cwd check can refuse it.
     const ev = (agent_session_id: string, event: string, cwd: string, agent_pid: number) =>
@@ -574,11 +576,35 @@ describe('workspace scoping security round 2 (R46)', () => {
       });
     expect(await ev('sess-a', 'SessionStart', join(repoA, 'sub'), 4242)).toMatchObject({ bound: true });
     await send(s, 'alpha-one', { priority: 'low', body: 'digest me' });
-    expect(await ev('sess-a', 'UserPromptSubmit', repoB, 4242)).toEqual({ bound: false, additional_context: null });
     expect(await ev('sess-c', 'SessionStart', repoB, 5151)).toEqual({ bound: false, additional_context: null });
+    // Neither a different agent process nor a reused pid may use sess-a's slot from another workspace.
+    broker.processProbe = (pids) => new Map(pids.map((x) => [x, `reused-${x}`]));
+    expect(await ev('sess-a', 'UserPromptSubmit', repoB, 4242)).toEqual({ bound: false, additional_context: null });
+    broker.processProbe = running;
+    expect(await ev('sess-a', 'UserPromptSubmit', repoB, 5151)).toEqual({ bound: false, additional_context: null });
+    expect(getSession(broker.db, a.welcome.session_id)).toMatchObject({
+      agent_session_id: 'sess-a',
+      state: 'online-idle',
+    });
     expect(getSession(broker.db, c.welcome.session_id)?.agent_session_id).toBeNull();
-    const ok = await ev('sess-a', 'UserPromptSubmit', repoA, 4242);
+    const ok = await ev('sess-a', 'UserPromptSubmit', repoB, 4242);
     expect(ok.additional_context).toContain('digest me');
+    expect(getSession(broker.db, a.welcome.session_id)).toMatchObject({ state: 'online-busy', workspace: ws(repoA) });
+    await ev('sess-a', 'Stop', repoB, 4242);
+    expect(getSession(broker.db, a.welcome.session_id)?.state).toBe('online-idle');
+    // A conversation switch outside the workspace stays unbound, and must not leave the new one reading sess-a's mail.
+    await send(s, 'alpha-one', { priority: 'low', body: 'for sess-a only' });
+    expect(await ev('sess-x', 'UserPromptSubmit', repoB, 4242)).toEqual({ bound: false, additional_context: null });
+    expect(getSession(broker.db, a.welcome.session_id)).toMatchObject({ agent_session_id: 'sess-a', state: 'offline' });
+    const who = await a.client.call<{ id: string; bound: boolean }>('session.whoami');
+    expect(who).toMatchObject({ bound: false });
+    expect(who.id).not.toBe(a.welcome.session_id);
+    expect(JSON.stringify(await a.client.call('msg.inbox'))).not.toContain('for sess-a only');
+    expect(await ev('sess-x', 'UserPromptSubmit', repoA, 4242)).toMatchObject({ bound: true });
+    // A late ending of the previous conversation neither switches back nor ends the new one's turn.
+    for (const late of ['Interrupt', 'StopFailure'])
+      expect(await ev('sess-a', late, repoA, 4242)).toEqual({ bound: false, additional_context: null });
+    expect(getSession(broker.db, who.id)).toMatchObject({ agent_session_id: 'sess-x', state: 'online-busy' });
   });
 
   it('N5: unread counts only deliveries the holder can see', async () => {

@@ -6,13 +6,13 @@ const root = resolve(import.meta.dirname, '../..');
 const json = (p: string) => JSON.parse(readFileSync(resolve(root, p), 'utf8'));
 
 describe('plugin manifests', () => {
-  it('claude plugin wires the MCP server and four hooks to the wigwag binary', () => {
+  it('claude plugin wires the MCP server and its lifecycle hooks to the wigwag binary', () => {
     expect(json('plugins/claude/.mcp.json').mcpServers.wigwag).toEqual({
       command: 'wigwag',
       args: ['mcp', '--agent', 'claude'],
     });
     const hooks = json('plugins/claude/hooks/hooks.json').hooks;
-    for (const ev of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop']) {
+    for (const ev of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'StopFailure', 'Interrupt']) {
       expect(hooks[ev][0].hooks[0].command).toBe(`wigwag hook claude ${ev}`);
     }
     expect(json('.claude-plugin/marketplace.json').plugins[0]).toMatchObject({

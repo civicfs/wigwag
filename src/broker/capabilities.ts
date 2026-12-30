@@ -55,6 +55,6 @@ export function capabilitiesFor(broker: Broker, s: SessionRow): SessionCapabilit
     codex_push: codexPushBlock(s) ? 'held' : 'trusted',
     codex_push_reason: codexPushBlock(s),
     codex_host_warning: codexHostWarning(s),
-    parent_liveness: app && s.agent_session_id ? 'thread-loaded' : 'unavailable',
+    parent_liveness: s.agent_start ? 'process-identity' : app && s.agent_session_id ? 'thread-loaded' : 'unavailable',
   };
 }

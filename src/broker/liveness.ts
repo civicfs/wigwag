@@ -95,6 +95,10 @@ export interface Liveness {
  * live → parent_state live; unknown → kept until both graceProbes consecutive unknown probes and graceMs have passed,
  * then today's behavior (offline). Connected verified Codex roots require both the grace duration and repeated
  * positive absence; uncertain metadata resets that absence grace. Every result must still own the binding after I/O.
+ *
+ * A Codex session with a recorded private parent (recordCodexParent) lives as long as that process while its MCP is
+ * connected. The parent may outlive one thread, so once the MCP link drops it counts only for the grace period after a
+ * broker restart, while the MCP reconnects.
  */
 export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liveness {
   const db = broker.db;
@@ -109,8 +113,11 @@ export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liv
   let stopped = false;
   let queuedKick: NodeJS.Immediate | null = null;
   const rechecks = new Set<NodeJS.Timeout>();
+  /** Codex slots with a recorded private parent whose MCP has not reconnected since this broker started. */
+  const restarting = new Set<string>();
 
   const connected = (s: SessionRow) => {
+    if (s.link === 'connected') restarting.delete(s.id);
     if (s.link === 'connected') unknownSince.delete(s.id);
   };
   broker.bus.on('session.available', connected);
@@ -177,7 +184,31 @@ export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liv
     mark(fresh, 'unknown');
   };
 
-  const applyConnectedCodex = (s: SessionRow, loaded: Set<string> | null) => {
+  /** Unlisted sessions whose recorded private parent still runs, or cannot be checked now; a gone parent has no entry. */
+  const privateParents = (live: SessionRow[], loaded: Set<string>): Map<string, ParentVerdict> => {
+    const found = live.flatMap((row) => {
+      const s = getSession(db, row.id);
+      return s?.agent_session_id &&
+        sameBinding(s, row) &&
+        !isLegacySession(db, s.id) &&
+        !loaded.has(s.agent_session_id) &&
+        (s.link === 'connected' || restarting.has(s.id)) &&
+        s.agent_pid !== null &&
+        s.agent_pid === s.mcp_ppid &&
+        s.agent_start
+        ? [{ id: s.id, pid: s.agent_pid, start: s.agent_start }]
+        : [];
+    });
+    const checks = checkIdentities(found, broker.processProbe);
+    return new Map(
+      found.flatMap(
+        (f, i): Array<[string, ParentVerdict]> =>
+          checks === null ? [[f.id, 'unknown']] : checks[i] ? [[f.id, 'live']] : [],
+      ),
+    );
+  };
+
+  const applyConnectedCodex = (s: SessionRow, loaded: Set<string> | null, parent?: ParentVerdict) => {
     const fresh = getSession(db, s.id);
     if (
       !fresh ||
@@ -188,9 +219,9 @@ export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liv
       !isVerifiedCodexBinding(broker, fresh)
     )
       return;
-    if (loaded === null || (fresh.agent_session_id && loaded.has(fresh.agent_session_id))) {
+    if (loaded === null || parent || (fresh.agent_session_id && loaded.has(fresh.agent_session_id))) {
       missingSince.delete(s.id);
-      mark(fresh, loaded === null ? 'unknown' : 'live');
+      mark(fresh, loaded === null || parent === 'unknown' ? 'unknown' : 'live');
       return;
     }
     const grace = missingSince.get(s.id) ?? { first: now(), probes: 0, owner: s };
@@ -251,7 +282,8 @@ export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liv
       (s) => s.agent === 'codex' && s.state !== 'offline' && s.link === 'disconnected' && !s.retired_at,
     );
     const loaded = snapshot ? (broker.codexNames?.loadedIn(snapshot) ?? null) : null;
-    for (const s of live.filter((s) => s.link === 'connected')) applyConnectedCodex(s, loaded);
+    const own = loaded ? privateParents(live, loaded) : new Map<string, ParentVerdict>();
+    for (const s of live.filter((s) => s.link === 'connected')) applyConnectedCodex(s, loaded, own.get(s.id));
     for (const s of codex)
       apply(
         s,
@@ -263,7 +295,9 @@ export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liv
               ? 'unknown'
               : loaded.has(s.agent_session_id)
                 ? 'live'
-                : 'gone',
+                : own.has(s.id)
+                  ? 'unknown'
+                  : 'gone',
       );
   };
 
@@ -305,9 +339,14 @@ export function installLiveness(broker: Broker, opts: LivenessOptions = {}): Liv
     queuedKick = null;
     unknownSince.clear();
     missingSince.clear();
+    restarting.clear();
     broker.bus.off('session.available', connected);
   };
-  broker.onStart.push(kick);
+  broker.onStart.push(() => {
+    for (const s of listSessions(db))
+      if (s.agent === 'codex' && s.state !== 'offline' && !s.retired_at && s.agent_start) restarting.add(s.id);
+    kick();
+  });
   broker.onStop.push(stop);
   const liveness: Liveness = { probeNow, kick, stop };
   broker.liveness = liveness;

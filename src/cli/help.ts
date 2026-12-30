@@ -232,7 +232,7 @@ export const COMMANDS: CommandHelp[] = [
   {
     name: 'hook',
     summary: 'hook handler (run by the Claude plugin)',
-    usage: ['wigwag hook claude <SessionStart|UserPromptSubmit|PostToolUse|Stop>'],
+    usage: ['wigwag hook claude <SessionStart|UserPromptSubmit|PostToolUse|Stop|StopFailure|Interrupt>'],
     flags: [],
   },
   {
