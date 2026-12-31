@@ -29,6 +29,14 @@ type Attached = {
   revalidation?: Revalidation;
 };
 export const CODEX_QUESTION_IDLE_GRACE_MS = 2000;
+/** Turns per page while recovering questions; one page must stay under the transport's 16 MiB frame limit. */
+const RECOVERY_PAGE_TURNS = 20;
+const RECOVERY_MAX_PAGES = 25;
+type NativeTurn = { id: string; status: string; items: unknown[] };
+/** An app-server that predates a method rejects its name, not its parameters. */
+const unsupportedMethod = (e: unknown, method: string): boolean =>
+  e instanceof Error &&
+  (e.message.includes('app-server error -32601') || e.message.includes(`unknown variant \`${method}\``));
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
 
 /** Native requests are answered only after a matching allowlisted PreToolUse capture. */
@@ -229,10 +237,15 @@ export class CodexQuestions {
               ['pending', 'answered'].includes(q.state),
           );
         if (outstanding.length || entry.revalidation?.size) {
-          const history = (await app.call('thread/read', { threadId: entry.native, includeTurns: true })) as {
-            thread?: { turns?: Array<{ id: string; status: string; items: unknown[] }> };
-          };
-          for (const turn of history.thread?.turns ?? []) {
+          const wanted = new Set(outstanding.map((q) => q.turn_id));
+          for (const id of entry.revalidation?.keys() ?? []) {
+            const q = this.service.get(id);
+            if (q) wanted.add(q.turn_id);
+          }
+          const turns = await this.recentTurns(entry, wanted);
+          // A resolution that arrived meanwhile explains why its turn ended: apply it before the turn's end cancels it.
+          for (const frame of entry.buffered) if (frame.method === 'serverRequest/resolved') this.receive(entry, frame);
+          for (const turn of turns) {
             if (turn.status === 'inProgress') entry.activeTurn = turn.id;
             for (const item of turn.items)
               this.receive(entry, {
@@ -260,6 +273,48 @@ export class CodexQuestions {
       }
     })();
     return entry.starting;
+  }
+  /** Turns from the oldest wanted one to the newest, in order. Unfound turns end the search at a fixed bound; their relays stay. */
+  private async recentTurns(e: Attached, wanted: Set<string>): Promise<NativeTurn[]> {
+    const method = 'thread/turns/list';
+    const missing = new Set(wanted);
+    const turns = new Map<string, NativeTurn>(); // newest first
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      let page: { data?: NativeTurn[]; nextCursor?: string | null };
+      try {
+        page = (await e.app.call(method, {
+          threadId: e.native,
+          itemsView: 'full',
+          sortDirection: 'desc',
+          limit: RECOVERY_PAGE_TURNS,
+          deferImages: true,
+          ...(cursor ? { cursor } : {}),
+        })) as typeof page;
+      } catch (err) {
+        if (cursor || !unsupportedMethod(err, method)) throw err;
+        const history = (await e.app.call('thread/read', { threadId: e.native, includeTurns: true })) as {
+          thread?: { turns?: NativeTurn[] };
+        };
+        if (e.closed || this.stopped) throw new Error('Codex question recovery cancelled');
+        return history.thread?.turns ?? [];
+      }
+      if (e.closed || this.stopped) throw new Error('Codex question recovery cancelled');
+      if (!Array.isArray(page?.data)) throw new Error('malformed thread/turns/list data');
+      for (const turn of page.data) {
+        if (!turns.has(turn.id)) turns.set(turn.id, turn);
+        missing.delete(turn.id);
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (cursor && cursors.has(cursor)) throw new Error('thread/turns/list repeated a cursor');
+      if (cursor) cursors.add(cursor);
+    } while (cursor && missing.size && cursors.size < RECOVERY_MAX_PAGES);
+    if (missing.size)
+      this.service.broker.log(
+        `Codex question recovery: ${e.session}: ${missing.size} turn(s) not found in the newest ${turns.size}; their relays are retained`,
+      );
+    return [...turns.values()].reverse();
   }
   private waiting(
     session: string,

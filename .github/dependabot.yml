@@ -8,6 +8,10 @@ updates:
     groups:
       development:
         dependency-type: development
+      # CI audits the whole production tree, so fixes for separate advisories can only pass together.
+      security:
+        applies-to: security-updates
+        patterns: ['*']
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -47,7 +47,13 @@ class Metadata extends EventEmitter {
     this.emit('disconnected');
   }
 }
-type NativeQuestions = { request: AppFrame | null; turns: unknown[]; unavailable: boolean; apps: Questions[] };
+type NativeQuestions = {
+  request: AppFrame | null;
+  turns: unknown[];
+  unavailable: boolean;
+  apps: Questions[];
+  resolvedDuringRead?: number;
+};
 class Questions extends EventEmitter {
   sent: unknown[] = [];
   calls: Array<{ method: string; params: unknown }> = [];
@@ -60,10 +66,15 @@ class Questions extends EventEmitter {
   async call(method: string, params: unknown) {
     this.calls.push({ method, params });
     await this.onCall?.(method, params);
-    if (this.state.unavailable && ['thread/resume', 'thread/read'].includes(method))
+    if (this.state.unavailable && ['thread/resume', 'thread/turns/list'].includes(method))
       throw new Error('fixture replay unavailable');
     if (method === 'thread/resume' && this.state.request) this.emit('message', this.state.request);
-    return { thread: { turns: this.state.turns } };
+    if (method === 'thread/turns/list' && this.state.resolvedDuringRead !== undefined)
+      this.emit('message', {
+        method: 'serverRequest/resolved',
+        params: { threadId: 'T', requestId: this.state.resolvedDuringRead },
+      });
+    return { data: [...this.state.turns].reverse(), nextCursor: null };
   }
   send(frame: unknown) {
     this.sent.push(frame);
@@ -317,7 +328,7 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
         await until(
           () =>
             f.nativeQuestions.apps.length > 1 &&
-            !!f.nativeQuestions.apps.at(-1)?.calls.some((c) => c.method === 'thread/read'),
+            !!f.nativeQuestions.apps.at(-1)?.calls.some((c) => c.method === 'thread/turns/list'),
         );
         const owner = await ownerClient(f.home);
         cleanup.push(() => owner.destroy());
@@ -520,7 +531,7 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
         await until(
           () =>
             f.nativeQuestions.apps.length > 1 &&
-            !!f.nativeQuestions.apps.at(-1)?.calls.some((c) => c.method === 'thread/read'),
+            !!f.nativeQuestions.apps.at(-1)?.calls.some((c) => c.method === 'thread/turns/list'),
         );
         await fresh.client.call('sys.ping');
         const submissions = () =>
@@ -543,6 +554,7 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
     'active',
     'answered',
     'already-sent',
+    'sent-then-completed',
     'native-resolved',
     'turn-ended',
     'replay-unavailable',
@@ -583,20 +595,21 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
     if (!['answered', 'replay-unavailable'].includes(scenario)) oldApp.emit('message', request);
     if (['answered', 'replay-unavailable'].includes(scenario))
       await f.lead.client.call('question.answer', { relay_id: q.id, answers: { q1: ['A'] } });
-    if (scenario === 'already-sent')
+    if (['already-sent', 'sent-then-completed'].includes(scenario))
       await f.lead.client.call('question.answer', { relay_id: q.id, answers: { q1: ['A'] } });
-    expect(oldApp.sent).toHaveLength(scenario === 'already-sent' ? 1 : 0);
+    expect(oldApp.sent).toHaveLength(['already-sent', 'sent-then-completed'].includes(scenario) ? 1 : 0);
     await f.disconnect();
     f.nativeQuestions.request = request;
     if (scenario === 'native-resolved') {
       f.nativeQuestions.request = null;
       oldApp.emit('message', { method: 'serverRequest/resolved', params: { threadId: 'T', requestId: 42 } });
     }
-    if (scenario === 'turn-ended') {
+    if (['turn-ended', 'sent-then-completed'].includes(scenario)) {
       f.nativeQuestions.request = null;
       f.nativeQuestions.turns = [{ id: 'turn1', status: 'completed', items: [] }];
     }
     if (scenario === 'replay-unavailable') f.nativeQuestions.unavailable = true;
+    if (scenario === 'sent-then-completed') f.nativeQuestions.resolvedDuringRead = 42;
     if (scenario === 'request-id-changed') f.nativeQuestions.request = { ...request, id: 43 };
     const fresh = await f.connect();
     await fresh.client.call('session.bind', { agent_session_id: 'T', question_relay_version: 1 });
@@ -611,6 +624,9 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
       applied?.emit('message', { method: 'serverRequest/resolved', params: { threadId: 'T', requestId: 42 } });
       await until(() => f.broker.questions.get(q.id)?.state === 'applied');
       f.broker.questions.emit('changed');
+      expect(f.nativeQuestions.apps.flatMap((app) => app.sent)).toHaveLength(1);
+    } else if (scenario === 'sent-then-completed') {
+      await until(() => f.broker.questions.get(q.id)?.state === 'applied');
       expect(f.nativeQuestions.apps.flatMap((app) => app.sent)).toHaveLength(1);
     } else if (['native-resolved', 'turn-ended'].includes(scenario)) {
       await until(() => f.broker.questions.get(q.id)?.state === 'cancelled');
@@ -667,7 +683,11 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
         )
         .run(duplicate.id);
     }
-    if (condition === 'unloaded') f.app.loaded = [];
+    if (condition === 'unloaded') {
+      // The post-disconnect recheck would otherwise take the old slot offline first on a slow runner (covered below).
+      f.broker.liveness?.stop();
+      f.app.loaded = [];
+    }
     if (condition === 'non-root') f.app.root = false;
     if (condition === 'metadata-down') f.app.down = true;
     if (condition === 'unsupported-old')
@@ -701,6 +721,33 @@ describe('verified Codex MCP reattachment without a remembered slot', () => {
     ).rejects.toBeDefined();
     expect(await fresh.client.call('session.whoami')).toMatchObject({ id: fresh.welcome.session_id, bound: false });
     expect(getSession(f.broker.db, f.old.welcome.session_id)?.agent_session_id).toBe('T');
+    expect(f.broker.questions.assignment(f.assignment.id)?.worker_session_id).toBe(f.old.welcome.session_id);
+    expect(deliveriesOfMessage(f.broker.db, f.mail.id)[0]?.state).toBe('held');
+    expect(JSON.stringify(await fresh.client.call('msg.inbox'))).not.toContain(f.mail.id);
+  });
+
+  it('keeps mail and assignment on the old slot when liveness expires it before the bind', async () => {
+    const f = await boot();
+    await f.disconnect();
+    f.app.loaded = [];
+    // A background pass already in flight may be joined, so wait for the outcome instead of counting probes.
+    await until(() => {
+      void f.broker.liveness?.probeNow();
+      return getSession(f.broker.db, f.old.welcome.session_id)?.state === 'offline';
+    });
+    const fresh = await f.connect();
+    await fresh.client.call('session.bind', { agent_session_id: 'T' });
+    expect(await fresh.client.call('session.whoami')).toMatchObject({
+      id: fresh.welcome.session_id,
+      bound: true,
+      codex_push_reason: 'root-not-loaded',
+    });
+    expect(getSession(f.broker.db, f.old.welcome.session_id)).toMatchObject({
+      name: 'cx-worker',
+      agent_session_id: 'T',
+      state: 'offline',
+      retired_into: null,
+    });
     expect(f.broker.questions.assignment(f.assignment.id)?.worker_session_id).toBe(f.old.welcome.session_id);
     expect(deliveriesOfMessage(f.broker.db, f.mail.id)[0]?.state).toBe('held');
     expect(JSON.stringify(await fresh.client.call('msg.inbox'))).not.toContain(f.mail.id);

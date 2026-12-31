@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.57.0 — 2026-12-30
+
+- Keep `codex exec` sessions and sessions of private Codex app-servers online while their own process runs. The shared
+  daemon never lists their threads, so Wigwag marked them offline and closed their MCP connection after about a minute.
+  They receive messages at hook boundaries and through the inbox; queue pushes still need the shared daemon.
+- Give those sessions a grace period to reconnect after a broker restart instead of expiring them at once.
+- Keep an established Claude conversation's hooks and questions working after its shell moves into another repository.
+  First binds and conversation switches still require the session's own workspace. A switch made elsewhere now detaches
+  the previous conversation, so the new one can no longer read its inbox.
+- Return Claude sessions to idle when a turn is interrupted or ends in an API error (`Interrupt` needs Claude Code
+  2.1.335+). The documented minimum is now 2.1.101, which tolerates hook events it does not know.
+- Recover Codex questions with paged `thread/turns/list` reads instead of deprecated full-history reads. Older Codex
+  versions without that method keep the previous read. An answer confirmed during recovery is recorded as applied even
+  when its turn has already completed.
+- Update the CLI, broker and plugins together (`wigwag update --apply`): an older CLI or broker ignores the new
+  turn-end hooks, and those sessions keep the previous busy/idle behaviour.
+- Update the pinned `ws` (8.23.4) and `zod` (4.6.7) dependencies and the locked transitive packages to
+  releases that fix their published security advisories. Update the MCP SDK to 1.32.3 and React to 19.3.1.
+- Build with tsup 9 and test with Vitest 5.1.
+- Make the unloaded Codex reattachment test independent of the background liveness recheck, and cover the
+  case where that recheck takes the old session offline first.
+
 ## 0.56.0 — 2026-10-23
 
 - Accept every Codex host version from 0.162.1 onward, including future minor and

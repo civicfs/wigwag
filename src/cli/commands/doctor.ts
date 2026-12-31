@@ -294,8 +294,8 @@ export async function cmdDoctor(args: string[] = []): Promise<void> {
   if (checkClaude && !mode.enabled) {
     const claude = run('claude', ['--version']);
     add(
-      claude.ok && atLeast(claude.out, [2, 1, 80]),
-      'claude >= 2.1.80 (channels)',
+      claude.ok && atLeast(claude.out, [2, 1, 101]),
+      'claude >= 2.1.101 (channels, hooks)',
       claude.out.trim() || 'claude not found',
     );
   }

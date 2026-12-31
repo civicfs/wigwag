@@ -270,6 +270,158 @@ describe('parent probe loop (W8)', () => {
     expect(getSession(broker.db, c.welcome.session_id)).toMatchObject({ state: 'offline', name: null });
   });
 
+  describe('Codex outside the shared daemon (codex exec, private app-servers)', () => {
+    const EXEC = 7001;
+    const hello = (extra: Partial<Hello> = {}) => ({
+      agent: 'codex' as const,
+      requested_name: 'exec-worker',
+      pid_chain: [EXEC + 1, EXEC],
+      mcp_ppid: EXEC,
+      ...extra,
+    });
+    const expire = async (broker: Awaited<ReturnType<typeof boot>>['broker']) => {
+      for (let i = 0; i < 4; i++) {
+        await broker.liveness?.probeNow();
+        clock += 60_000;
+      }
+    };
+    async function execBound(home: string) {
+      procs.set(EXEC, 'start-exec');
+      const c = await mcpClient(home, hello());
+      cleanup.push(() => c.client.destroy());
+      await c.client.call('session.bind', { agent_session_id: 'E' });
+      return c;
+    }
+
+    it('stays online and reachable at hook boundaries while its own process runs', async () => {
+      const { home, broker, app } = await boot();
+      app.loaded.add('other-thread');
+      const c = await execBound(home);
+      const id = c.welcome.session_id;
+      await expire(broker);
+      expect(getSession(broker.db, id)).toMatchObject({
+        state: 'online-idle',
+        link: 'connected',
+        parent_state: 'live',
+        agent_pid: EXEC,
+        codex_push_reason: 'root-not-loaded',
+      });
+      const peer = await mcpClient(home, { requested_name: 'peer-one' });
+      cleanup.push(() => peer.client.destroy());
+      await peer.client.call('msg.send', {
+        to: 'exec-worker',
+        subject: 's',
+        body: 'EXEC-MAIL',
+        priority: 'normal',
+        attachments: [],
+      });
+      expect((await c.client.call<{ text: string | null }>('session.digest', {})).text).toContain('EXEC-MAIL');
+      c.client.destroy();
+      await until(() => getSession(broker.db, id)?.state === 'offline');
+    });
+
+    it('expires when its process is gone or its pid was reused', async () => {
+      const { home, broker } = await boot();
+      const c = await execBound(home);
+      await broker.liveness?.probeNow();
+      procs.set(EXEC, 'start-other');
+      await expire(broker);
+      expect(getSession(broker.db, c.welcome.session_id)?.state).toBe('offline');
+    });
+
+    it('never treats the shared daemon as a private parent', async () => {
+      const { home, broker, app } = await boot();
+      app.loaded.add('E');
+      const listed = await execBound(home);
+      await broker.liveness?.probeNow();
+      expect(getSession(broker.db, listed.welcome.session_id)?.agent_pid).toBeNull();
+      const sibling = await mcpClient(home, hello({ requested_name: 'sibling-one', pid_chain: [EXEC + 2, EXEC] }));
+      cleanup.push(() => sibling.client.destroy());
+      await sibling.client.call('session.bind', { agent_session_id: 'S' });
+      await expire(broker);
+      expect(getSession(broker.db, sibling.welcome.session_id)?.state).toBe('offline');
+      app.loaded.clear();
+      await expire(broker);
+      expect(getSession(broker.db, listed.welcome.session_id)?.state).toBe('offline');
+    });
+
+    it('a daemon thread unloaded before the first probe is not mistaken for a private one', async () => {
+      const { home, broker, app } = await boot();
+      await broker.liveness?.probeNow();
+      app.loaded.add('E');
+      const c = await execBound(home);
+      app.loaded.clear();
+      await expire(broker);
+      expect(getSession(broker.db, c.welcome.session_id)).toMatchObject({ state: 'offline', agent_pid: null });
+    });
+
+    it('records the parent at bind and keeps the session while process checks fail', async () => {
+      const { home, broker } = await boot();
+      await broker.liveness?.probeNow();
+      const c = await execBound(home);
+      const row = () => getSession(broker.db, c.welcome.session_id);
+      expect(row()?.agent_pid).toBe(EXEC);
+      probeFails = true;
+      await expire(broker);
+      expect(row()).toMatchObject({ state: 'online-idle', parent_state: 'unknown' });
+      probeFails = false;
+      await broker.liveness?.probeNow();
+      expect(row()?.parent_state).toBe('live');
+    });
+
+    it.each(['reconnects', 'reconnects-late', 'probe-fails', 'never-returns', 'exited'])(
+      'after a broker restart: %s',
+      async (outcome) => {
+        const first = await boot();
+        const c = await execBound(first.home);
+        const id = c.welcome.session_id;
+        await first.broker.liveness?.probeNow();
+        c.client.destroy();
+        // The row as a crashed or replaced broker leaves it: online, with its recorded parent.
+        await first.broker.stop();
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(`${first.home}/state.db`);
+        db.prepare("UPDATE sessions SET state='online-idle',link='connected' WHERE id=?").run(id);
+        db.close();
+        if (outcome === 'exited') procs.delete(EXEC);
+        if (outcome === 'probe-fails') probeFails = true;
+        const app = new FakeApp();
+        const broker = await startBroker(first.home, {
+          processProbe: probe,
+          codexNames: new CodexNames({ factory: () => app, indexPath: `${first.home}/missing-session-index.jsonl` }),
+          liveness: { intervalMs: 3_600_000, graceMs: 60_000, graceProbes: 3, now: () => clock },
+        });
+        cleanup.push(() => broker.stop());
+        await broker.liveness?.probeNow();
+        if (outcome === 'exited') {
+          await until(() => getSession(broker.db, id)?.state === 'offline');
+          return;
+        }
+        await broker.liveness?.probeNow();
+        expect(getSession(broker.db, id)).toMatchObject({ state: 'online-idle', link: 'disconnected' });
+        if (outcome === 'probe-fails') return;
+        if (outcome === 'reconnects-late') {
+          await expire(broker);
+          expect(getSession(broker.db, id)?.state).toBe('offline');
+        }
+        if (outcome !== 'never-returns') {
+          const again = await mcpClient(first.home, hello({ resume_session_id: id }));
+          cleanup.push(() => again.client.destroy());
+          expect(again.welcome.session_id).toBe(id);
+          await expire(broker);
+          expect(getSession(broker.db, id)).toMatchObject({
+            state: 'online-idle',
+            link: 'connected',
+            agent_session_id: 'E',
+          });
+        } else {
+          await expire(broker);
+          expect(getSession(broker.db, id)?.state).toBe('offline');
+        }
+      },
+    );
+  });
+
   it.each(['loaded', 'unavailable'])('restarts connected Codex absence grace after %s evidence', async (recovery) => {
     const { home, broker, app } = await boot();
     await broker.liveness?.probeNow();

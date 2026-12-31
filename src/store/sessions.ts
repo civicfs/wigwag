@@ -50,6 +50,7 @@ export interface SessionRow {
   parent_state: ParentState;
   /** Claude: the agent process the hook ran under (agentAncestor); Codex: null (the shared daemon is not one thread). */
   agent_pid: number | null;
+  /** Claude: the agent process. Codex: the MCP parent, only while the shared daemon does not list the thread. */
   /** Process start identity of agent_pid at bind (src/proc/identity.ts); null when it could not be captured. */
   agent_start: string | null;
   parent_checked_at: string | null;

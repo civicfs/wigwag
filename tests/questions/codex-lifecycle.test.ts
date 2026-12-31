@@ -59,7 +59,7 @@ async function boot() {
         this.subscribed = false;
         return { status: 'unsubscribed' };
       }
-      return { thread: { turns: [] } };
+      return { data: [], thread: { turns: [] } };
     }
     send(frame: unknown) {
       this.sent.push(frame);

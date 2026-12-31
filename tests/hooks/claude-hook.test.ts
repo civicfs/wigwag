@@ -230,6 +230,46 @@ describe('claude hook command', () => {
     sender.client.close();
     a.client.close();
   });
+
+  it.each(['StopFailure', 'Interrupt'] as const)('%s ends the turn silently and keeps the digest', async (event) => {
+    const started = await startTestBroker();
+    broker = started.broker;
+    const claude = await startClaude();
+    const a = await mcpClient(started.home, { requested_name: 'claude-main', mcp_ppid: claude.pid });
+    await hookIn(claude, started.home, 'UserPromptSubmit', 'cs-3');
+    const state = () => getSession(started.broker.db, a.welcome.session_id)?.state;
+    expect(state()).toBe('online-busy');
+    const sender = await mcpClient(started.home, { requested_name: 'peer-sender', mcp_ppid: 1 });
+    const mail = { to: 'claude-main', subject: 'fyi', body: 'LOW-TOKEN-8', priority: 'low', attachments: [] };
+    await sender.client.call('msg.send', mail);
+    const ended = await hookIn(claude, started.home, event, 'cs-3');
+    expect(ended).toMatchObject({ status: 0, stdout: '' });
+    expect(state()).toBe('online-idle');
+    expect((await hookIn(claude, started.home, 'UserPromptSubmit', 'cs-3')).stdout).toContain('LOW-TOKEN-8');
+    sender.client.close();
+    a.client.close();
+  });
+
+  it('a late Interrupt of an earlier prompt does not end the turn that followed it', async () => {
+    const started = await startTestBroker();
+    broker = started.broker;
+    const claude = await startClaude();
+    const a = await mcpClient(started.home, { requested_name: 'claude-main', mcp_ppid: claude.pid });
+    const run = (event: string, prompt_id: string) =>
+      claude.run(
+        [process.execPath, DIST_MAIN, 'hook', 'claude', event],
+        JSON.stringify({ session_id: 'cs-4', cwd: '/w/myproject', hook_event_name: event, prompt_id }),
+        { WIGWAG_HOME: started.home },
+      );
+    const state = () => getSession(started.broker.db, a.welcome.session_id)?.state;
+    await run('UserPromptSubmit', 'prompt-1');
+    await run('UserPromptSubmit', 'prompt-2');
+    await run('Interrupt', 'prompt-1');
+    expect(state()).toBe('online-busy');
+    await run('Interrupt', 'prompt-2');
+    expect(state()).toBe('online-idle');
+    a.client.close();
+  });
 });
 
 // E-3 cold start: the SessionStart hook runs before the MCP server registers, finds 0 candidates and returns nothing.

@@ -97,6 +97,8 @@ export class Broker {
     snapshot?: import('../native/codex-names.js').CodexMetadataSnapshot,
   ) => Promise<import('./codex-push.js').CodexPushBlockReason | null> = async () => 'app-server-unavailable';
   processProbe: ProcessProbe = systemProbe;
+  /** Session id → native thread the shared Codex daemon has listed; its later silence about it is evidence. */
+  readonly codexListed = new Map<string, string>();
   /** No trusted concrete Codex thread ID is available from the shipped hooks yet. */
   trustedThreadId: (session: SessionRow) => string | null = () => null;
   liveness: Liveness | null = null;

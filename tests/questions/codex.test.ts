@@ -11,11 +11,21 @@ class FakeApp extends EventEmitter {
   turns: unknown[] = [];
   onRead?: () => void;
   rejectTurns = false;
+  pageSize = 100;
+  pagedTurns = true;
   async connect() {}
   async call(method: string, params: unknown) {
     this.calls.push({ method, params });
     if (this.rejectTurns && method.startsWith('turn/')) throw new Error('Native response lost after submission');
-    if (method === 'thread/read') this.onRead?.();
+    if (method === 'thread/turns/list') {
+      if (!this.pagedTurns)
+        throw new Error('Codex app-server error -32600: Invalid request: unknown variant `thread/turns/list`');
+      const from = Number((params as { cursor?: string }).cursor ?? 0);
+      if (from === 0) this.onRead?.();
+      const newest = [...this.turns].reverse();
+      const next = from + this.pageSize;
+      return { data: newest.slice(from, next), nextCursor: next < newest.length ? String(next) : null };
+    }
     return { thread: { id: 'native-worker', turns: this.turns } };
   }
   send(f: unknown) {
@@ -304,6 +314,52 @@ describe('Codex native question bridge', () => {
     await adapter.attach(getSession(broker.db, worker.welcome.session_id)!);
     expect(app.calls.filter((c) => c.method.startsWith('turn/'))).toEqual([]);
     expect(broker.questions.get(q.id)?.state).toBe('cancelled');
+  });
+  it.each(['paged', 'older-codex'])('recovers only the turns it needs, oldest first (%s)', async (mode) => {
+    const app = new FakeApp();
+    app.pageSize = 2;
+    app.pagedTurns = mode === 'paged';
+    const { worker, q } = await setup('codex_async');
+    adapter.stop();
+    const reply = {
+      type: 'userMessage',
+      content: [
+        {
+          type: 'text',
+          text: `<send_user_message_question_reply>${JSON.stringify([
+            { answer: 'Human', questionItemId: JSON.stringify(['request_user_input_async', 'call1', 0]) },
+          ])}</send_user_message_question_reply>`,
+        },
+      ],
+    };
+    const ask = {
+      type: 'agentMessage',
+      id: 'call1',
+      delivery: 'async',
+      questions: [{ title: 'Which?', options: ['A'] }],
+    };
+    const turn = (id: string, items: unknown[] = []) => ({ id, status: 'completed', items });
+    // The reply lives in a later turn and a newer page than the question: only oldest-first replay can match them.
+    app.turns = [turn('t-5'), turn('t-4'), turn('t-3'), turn('turn1', [ask]), turn('turn2'), turn('turn3', [reply])];
+    adapter = new CodexQuestions(broker.questions, () => app);
+    await adapter.attach(getSession(broker.db, worker.welcome.session_id)!);
+    expect(broker.questions.get(q.id)?.state).toBe('cancelled');
+    const reads = app.calls.filter((c) => c.method === 'thread/turns/list');
+    if (mode === 'paged') {
+      expect(reads.map((c) => c.params.cursor)).toEqual([undefined, '2']);
+      expect(app.calls.some((c) => c.method === 'thread/read')).toBe(false);
+    } else expect(app.calls.filter((c) => c.method === 'thread/read')).toHaveLength(1);
+  });
+  it('stops searching a long history for a missing turn and retains its relay', async () => {
+    const { worker, q } = await setup('codex_async');
+    adapter.stop();
+    const app = new FakeApp();
+    app.pageSize = 1;
+    app.turns = Array.from({ length: 200 }, (_, i) => ({ id: `other-${i}`, status: 'completed', items: [] }));
+    adapter = new CodexQuestions(broker.questions, () => app);
+    await adapter.attach(getSession(broker.db, worker.welcome.session_id)!);
+    expect(app.calls.filter((c) => c.method === 'thread/turns/list')).toHaveLength(25);
+    expect(broker.questions.get(q.id)?.state).toBe('pending');
   });
   it('cancels async questions from interrupted turns during recovery', async () => {
     const { lead, worker, q } = await setup('codex_async');

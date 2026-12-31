@@ -56,7 +56,7 @@ resolution; PID reuse within the same second by the same uid cannot be distingui
 
 ## Install
 
-The current source release is **0.56.0**. GitHub releases and npm
+The current source release is **0.57.0**. GitHub releases and npm
 packages are published separately; check the [npm package page](https://www.npmjs.com/package/@civicfs/wigwag)
 for registry availability. Live native-question tests (0.2.0) used macOS, Claude Code
 **2.1.296**, and Codex **0.162.1**; 0.3.x's new behaviour is covered by automated tests
@@ -65,7 +65,7 @@ provider integration on Linux has not been tested end to end. See the
 [verification report](docs/native-question-relay-2026-10-13.md).
 
 You need Node **24+**, Git, and the CLI for each provider you use. Claude's channel
-integration needs Claude Code 2.1.80+; Codex needs its shared app-server with
+integration needs Claude Code 2.1.101+; Codex needs its shared app-server with
 `daemon_auto_start` enabled.
 
 From source:

@@ -1,3 +1,4 @@
+import { type ProcessProbe, sameProcess } from '../proc/identity.js';
 import { type Db, nowIso } from './db.js';
 import type { SessionRow } from './sessions.js';
 
@@ -39,3 +40,24 @@ export const provenUntrustedBinding = (db: Db, s: SessionRow): boolean => {
   const origin = bindingOrigin(db, s);
   return origin === 'raw-bind' || origin === 'legacy-unverified';
 };
+
+/**
+ * A hook of a conversation that a verified hook already bound to this slot, sent by the same live agent process. Its
+ * cwd follows the session's shell (`cd` into a nested repository), so it says nothing about the slot's identity.
+ */
+export const isEstablishedClaudeHook = (
+  db: Db,
+  s: SessionRow,
+  native: string,
+  agentPid: number | null,
+  probe: ProcessProbe,
+): boolean =>
+  s.agent === 'claude' &&
+  s.link === 'connected' &&
+  s.agent_session_id === native &&
+  agentPid !== null &&
+  s.mcp_ppid === agentPid &&
+  s.agent_pid === agentPid &&
+  !!s.agent_start &&
+  bindingOrigin(db, s) === 'hook-verified' &&
+  sameProcess({ pid: agentPid, start: s.agent_start }, probe) === true;

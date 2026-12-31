@@ -8,7 +8,15 @@ import { agentAncestor, processChain } from '../proc/ancestors.js';
 import { frameLimit } from '../protocol/frame.js';
 import { assertRehearsalStoragePaths, writeStorageFile } from '../rehearsal.js';
 
-export type ClaudeHookEvent = 'SessionStart' | 'UserPromptSubmit' | 'PostToolUse' | 'Stop';
+export const CLAUDE_HOOK_EVENTS = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'PostToolUse',
+  'Stop',
+  'StopFailure',
+  'Interrupt',
+] as const;
+export type ClaudeHookEvent = (typeof CLAUDE_HOOK_EVENTS)[number];
 const CONTEXT_EVENTS = new Set<ClaudeHookEvent>(['SessionStart', 'UserPromptSubmit', 'PostToolUse']);
 
 class StdinTooLarge extends Error {}
@@ -75,6 +83,7 @@ export async function runClaudeHook(event: ClaudeHookEvent): Promise<void> {
         session_title?: unknown;
         transcript_path?: unknown;
         source?: unknown;
+        prompt_id?: unknown;
       };
       if (!input.session_id) throw new Error('hook input has no session_id');
       if (!(await canConnect(sockPath(home), ac.signal))) return;
@@ -104,6 +113,7 @@ export async function runClaudeHook(event: ClaudeHookEvent): Promise<void> {
         input.transcript_path.length <= 4096
           ? { transcript_path: input.transcript_path }
           : {}),
+        ...(typeof input.prompt_id === 'string' && input.prompt_id.length <= 100 ? { prompt_id: input.prompt_id } : {}),
         ...(typeof input.source === 'string' ? { source: input.source.slice(0, 32) } : {}),
       });
       if (r.additional_context && CONTEXT_EVENTS.has(event)) {

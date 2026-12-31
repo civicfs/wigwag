@@ -372,7 +372,11 @@ vitest, linted with biome.
   absence probes spanning 60 s; a loaded result or unavailable listing resets that absence grace. Expiry closes
   the exact old MCP connection so late hooks cannot revive the stale slot. Automatic MCP reconnects must
   prove that expired thread is a loaded root before reviving its slot. Metadata connection replacement
-  invalidates its outstanding evidence. No recorded evidence at
+  invalidates its outstanding evidence. That list covers only the shared daemon: `codex exec` and private app-servers
+  run their own. A verified session this daemon never listed, whose MCP parent is not the parent of a listed session,
+  records that parent's pid and start identity at bind and stays online while it runs (pushes stay held as
+  `root-not-loaded`; hooks and the inbox deliver). A private app-server can outlive one thread, so a dropped MCP link
+  takes the session offline as before, except that after a broker restart it has the unknown-parent grace to reconnect. No recorded evidence at
   disconnect (Claude without identity, Codex without app-server) keeps the 0.2 behavior; an unverifiable parent (probe
   error, legacy row at broker start) goes offline after 3 consecutive unknown probes and 60 s. A new MCP process under
   the same verified Claude parent re-attaches to a disconnected slot. Replacing an older connected MCP additionally

@@ -1,6 +1,7 @@
 import type { Broker } from '../broker/server.js';
 import { WigwagError } from '../errors.js';
 import type { Params } from '../protocol/rpc.js';
+import { isEstablishedClaudeHook } from '../store/binding-origin.js';
 import { listSessions } from '../store/sessions.js';
 import { normalizeNative } from './native.js';
 import type { QuestionService, Relay } from './service.js';
@@ -13,7 +14,8 @@ export function installQuestionHooks(broker: Broker, service: QuestionService): 
         s.agent === p.agent &&
         s.agent_session_id === p.native_session_id &&
         s.state !== 'offline' &&
-        s.workspace === workspace,
+        (s.workspace === workspace ||
+          isEstablishedClaudeHook(broker.db, s, p.native_session_id, p.agent_pid, broker.processProbe)),
     );
     const s = candidates.length === 1 ? candidates[0] : undefined;
     if (

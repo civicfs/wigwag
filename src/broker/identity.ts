@@ -7,7 +7,12 @@ import { captureIdentity, sameProcess } from '../proc/identity.js';
 import { type HookOrigin, trustedCodexHost, validateHookOrigin } from '../protocol/codex-hook.js';
 import type { Hello } from '../protocol/rpc.js';
 import { HANDSHAKE_VERSIONS } from '../protocol/rpc.js';
-import { bindingOrigin, provenUntrustedBinding, recordBindingOrigin } from '../store/binding-origin.js';
+import {
+  bindingOrigin,
+  isEstablishedClaudeHook,
+  provenUntrustedBinding,
+  recordBindingOrigin,
+} from '../store/binding-origin.js';
 import { isLegacySession, recordClientCompatibility } from '../store/compatibility.js';
 import { nowIso, tx } from '../store/db.js';
 import { scopeOf } from '../store/links.js';
@@ -536,7 +541,16 @@ export function installIdentity(broker: Broker): void {
       s.state === 'offline' &&
       s.agent_session_id &&
       s.bind_origin === 'hook-verified' &&
-      s.codex_push_reason === 'root-not-loaded'
+      s.codex_push_reason === 'root-not-loaded' &&
+      // A private parent's thread is never listed; the same live process reconnecting is the proof instead.
+      !(
+        !conn.legacy &&
+        s.agent_pid !== null &&
+        s.agent_pid === hello.mcp_ppid &&
+        s.agent_start &&
+        trustedCodexHost(hello.host_client, broker.config.codex.trusted_host_versions) &&
+        sameProcess({ pid: s.agent_pid, start: s.agent_start }, broker.processProbe) === true
+      )
     ) {
       // The retained MCP automatically retries this hint after liveness expires it. A reconnect alone cannot
       // revive a positively unloaded native thread or reserve its former name again.
@@ -1118,6 +1132,12 @@ export function installIdentity(broker: Broker): void {
     return result;
   };
 
+  /** Newest prompt each Claude slot worked on (Claude's prompt_id), to recognize a late turn-end hook. */
+  const prompts = new Map<string, string>();
+  broker.bus.on('session.offline', (s: SessionRow | undefined) => {
+    if (s) prompts.delete(s.id);
+  });
+
   broker.handle('hook.event', async ({ conn }, p) => {
     // The only await: resolved first, so the selection and binding below run in one tick.
     const hookWorkspace = await broker.workspaces.resolve(p.cwd);
@@ -1129,9 +1149,14 @@ export function installIdentity(broker: Broker): void {
         x.link === 'connected' &&
         x.agent_session_id === p.agent_session_id,
     );
-    // R46-N4: the hook's own cwd must resolve to the selected session's workspace, or it fails closed.
+    // R46-N4: a hook that would bind or switch a conversation must run in the selected session's workspace, or it fails
+    // closed. An established conversation keeps its slot (and that slot's workspace scope) wherever its shell goes.
     const wrongWorkspace = (x: SessionRow) => {
-      if (x.workspace === hookWorkspace) return false;
+      if (
+        x.workspace === hookWorkspace ||
+        isEstablishedClaudeHook(db, x, p.agent_session_id, p.agent_pid, broker.processProbe)
+      )
+        return false;
       broker.log(
         `hook.event ${p.event}: cwd ${p.cwd} is in workspace ${hookWorkspace}, session ${x.id} is in ${x.workspace}; not bound`,
       );
@@ -1147,6 +1172,11 @@ export function installIdentity(broker: Broker): void {
       broker.log(`hook.event ${p.event}: no agent process in the hook's pid chain; not bound`);
       return { bound: false, additional_context: null };
     }
+    // Claude accepts the next prompt, or a conversation switch, while these hooks still run: they only ever end the turn
+    // of a conversation that is still bound here.
+    const lateEnding = p.event === 'StopFailure' || p.event === 'Interrupt';
+    if (lateEnding && !(bound.length === 1 && bound[0].mcp_ppid === agentPid))
+      return { bound: false, additional_context: null };
     const matchingParents = listSessions(db).filter(
       (x) => x.agent === 'claude' && x.state !== 'offline' && !x.retired_at && x.mcp_ppid === agentPid,
     );
@@ -1156,7 +1186,8 @@ export function installIdentity(broker: Broker): void {
     const changing = source && source.agent_session_id !== null && source.agent_session_id !== p.agent_session_id;
     // Split before checking B's holder: even a refused B must never leave this connection reading A.
     // Without its MCP connection there is nothing to rewire: refuse until reconnect instead of overwriting A.
-    const split = changing && !wrongWorkspace(source) ? splitConversation(source, p.agent_session_id, p.event) : null;
+    // The split comes before the workspace check too: that check may leave B unbound, but never attached to A's slot.
+    const split = changing ? splitConversation(source, p.agent_session_id, p.event) : null;
     if (changing && !split) return { bound: false, additional_context: null };
     const own = split?.slot ?? source;
     if (!conn.legacy && own && own.link === 'connected' && !isLegacySession(db, own.id) && !wrongWorkspace(own)) {
@@ -1250,7 +1281,12 @@ export function installIdentity(broker: Broker): void {
     }
     if (validTranscriptPath(p.transcript_path, p.agent_session_id) && s.native_ref !== p.transcript_path)
       setNativeRef(db, s.id, p.transcript_path);
-    if (p.event !== 'Stop') {
+    const ended = p.event === 'Stop' || lateEnding;
+    const current = prompts.get(s.id);
+    if (lateEnding && p.prompt_id && current && p.prompt_id !== current)
+      return { bound: true, additional_context: null };
+    if (!ended && p.prompt_id) prompts.set(s.id, p.prompt_id);
+    if (!ended) {
       // W2: synchronous and bounded (sidecar ≤ 64 KiB; the 256 KiB transcript tail only at SessionStart).
       const title = resolveClaudeTitle({
         hookTitle: p.session_title ?? null,
@@ -1267,8 +1303,8 @@ export function installIdentity(broker: Broker): void {
       startContextOwed.delete(p.agent_session_id);
       return { bound: true, additional_context: sessionStartContext(fresh) };
     }
-    // Stop cannot carry additionalContext in Claude Code; taking the digest there would mark it delivered and lose it.
-    if (p.event === 'Stop') return { bound: true, additional_context: null };
+    // Turn-end events cannot carry additionalContext; taking the digest there would mark it delivered and lose it.
+    if (ended) return { bound: true, additional_context: null };
     // The digest is taken first: what it delivers counts as read, so the context's unread count excludes it.
     const digest = fresh.name && broker.digestProvider ? broker.digestProvider(fresh.name) : null;
     const owed = startContextOwed.delete(p.agent_session_id) ? sessionStartContext(fresh) : null;
