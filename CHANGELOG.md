@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.56.1 — unreleased
+## 0.57.0 — 2026-12-30
 
 - Keep `codex exec` sessions and sessions of private Codex app-servers online while their own process runs. The shared
   daemon never lists their threads, so Wigwag marked them offline and closed their MCP connection after about a minute.

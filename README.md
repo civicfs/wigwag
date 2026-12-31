@@ -56,7 +56,7 @@ resolution; PID reuse within the same second by the same uid cannot be distingui
 
 ## Install
 
-The current source release is **0.56.1**. GitHub releases and npm
+The current source release is **0.57.0**. GitHub releases and npm
 packages are published separately; check the [npm package page](https://www.npmjs.com/package/@civicfs/wigwag)
 for registry availability. Live native-question tests (0.2.0) used macOS, Claude Code
 **2.1.296**, and Codex **0.162.1**; 0.3.x's new behaviour is covered by automated tests
